@@ -1,4 +1,10 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 import argparse
+import os
+import tempfile
+from contextlib import contextmanager
+from dataclasses import replace
 import csv
 import json
 import logging
@@ -139,7 +145,7 @@ class Dataset:
     def to_csv(self, filename: str) -> None:
         target = Path(filename)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", newline="", encoding="utf-8") as stream:
+        with atomic_text(target) as stream:
             writer = csv.writer(stream)
             writer.writerow(("x", "y", "risk", "category"))
             for finding in self.findings:
@@ -228,8 +234,13 @@ class IDWModel:
         if not dataset.findings:
             raise ValueError("Cannot fit an empty dataset")
         points, values = dataset.arrays()
-        self.points = points * np.array([self.options.scale_x, self.options.scale_y])
-        self.values = values
+        # Aggregate colocated observations before selecting nearest neighbors.
+        unique, inverse = np.unique(points, axis=0, return_inverse=True)
+        counts = np.bincount(inverse)
+        self.points = unique * np.array([self.options.scale_x, self.options.scale_y])
+        self.values = np.bincount(inverse, weights=values) / counts
+        if not np.isfinite(self.points).all():
+            raise ValueError("Scaled coordinates overflow")
         self.tree = cKDTree(self.points)
         return self
 
@@ -262,8 +273,9 @@ class IDWModel:
         count = len(self.values) if self.options.neighbors is None else min(self.options.neighbors, len(self.values))
         result = []
         scale = np.array([self.options.scale_x, self.options.scale_y])
-        for start in range(0, len(targets), self.options.chunk_size):
-            chunk = targets[start:start + self.options.chunk_size]
+        batch_size = min(self.options.chunk_size, max(1, 250000 // count))
+        for start in range(0, len(targets), batch_size):
+            chunk = targets[start:start + batch_size]
             distances, indices = self.tree.query(chunk * scale, k=count, workers=1)
             distances = np.asarray(distances).reshape(len(chunk), count)
             indices = np.asarray(indices).reshape(len(chunk), count)
@@ -275,13 +287,17 @@ class IDWModel:
     def predict_one(self, x: float, y: float) -> Prediction:
         return self.predict(np.array([[x, y]], dtype=float))[0]
 
-    def predict_grid(self, bounds: Bounds, resolution: int) -> List[Prediction]:
+    def iter_grid(self, bounds: Bounds, resolution: int) -> Iterator[Prediction]:
         bounds.validate()
         if resolution < 1 or resolution > 2000:
             raise ValueError("Resolution must be in 1..2000")
         xs = np.linspace(bounds.xmin, bounds.xmax, resolution + 1)
         ys = np.linspace(bounds.ymin, bounds.ymax, resolution + 1)
-        return self.predict(np.array([(x, y) for x in xs for y in ys], dtype=float))
+        for x in xs:
+            yield from self.predict(np.column_stack((np.full(len(ys), x), ys)))
+
+    def predict_grid(self, bounds: Bounds, resolution: int) -> List[Prediction]:
+        return list(self.iter_grid(bounds, resolution))
 
 
 class Evaluator:
@@ -295,8 +311,8 @@ class Evaluator:
         return [part for part in np.array_split(indices, min(size, fold_count)) if len(part)]
 
     @classmethod
-    def cross_validate(cls, dataset: Dataset, options: ModelOptions, folds: int, seed: int) -> ValidationResult:
-        partitions = cls.folds(len(dataset.findings), folds, seed)
+    def cross_validate(cls, dataset: Dataset, options: ModelOptions, folds: int, seed: int, mode: str = "grouped") -> ValidationResult:
+        partitions = validation_partitions(dataset, folds, seed, mode)
         errors = []
         for test_indices in partitions:
             test_set = set(int(index) for index in test_indices)
@@ -319,12 +335,12 @@ class Evaluator:
         )
 
     @classmethod
-    def optimize(cls, dataset: Dataset, powers: Sequence[float], neighbors: Sequence[Optional[int]], folds: int, seed: int, base: ModelOptions) -> dict:
+    def optimize(cls, dataset: Dataset, powers: Sequence[float], neighbors: Sequence[Optional[int]], folds: int, seed: int, base: ModelOptions, mode: str = "grouped") -> dict:
         trials = []
         for power in powers:
             for count in neighbors:
                 options = ModelOptions(power, count, base.epsilon, base.scale_x, base.scale_y, base.chunk_size)
-                result = cls.cross_validate(dataset, options, folds, seed)
+                result = cls.cross_validate(dataset, options, folds, seed, mode)
                 trials.append(asdict(result))
         trials.sort(key=lambda entry: (entry["rmse"], entry["mae"], entry["power"]))
         return {"best": trials[0], "trials": trials}
@@ -384,7 +400,7 @@ class ReportWriter:
     def write_json(filename: str, payload: dict) -> None:
         target = Path(filename)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", encoding="utf-8") as stream:
+        with atomic_text(target) as stream:
             json.dump(payload, stream, indent=2, allow_nan=False, sort_keys=True)
             stream.write("\n")
 
@@ -392,7 +408,7 @@ class ReportWriter:
     def write_predictions(filename: str, predictions: Sequence[Prediction]) -> None:
         target = Path(filename)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", encoding="utf-8", newline="") as stream:
+        with atomic_text(target) as stream:
             writer = csv.writer(stream)
             writer.writerow(("x", "y", "predicted_risk", "neighbors", "nearest_distance", "local_spread"))
             for prediction in predictions:
@@ -494,6 +510,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sample-output")
     parser.add_argument("--block-size", type=float, default=20.0)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--dashboard", action="store_true")
+    parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--category")
+    parser.add_argument("--cv-mode", choices=("random", "grouped", "spatial"), default="grouped")
+    parser.add_argument("--neighbor-grid", nargs="+", type=parse_neighbors)
+    parser.add_argument("--apply-best", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--doctor", action="store_true")
     return parser
 
 
@@ -503,6 +527,8 @@ def run(args: argparse.Namespace) -> dict:
     if not args.input and not args.sample:
         raise ValueError("Provide --input or --sample")
     dataset = Dataset.from_csv(args.input, strict=not args.skip_invalid) if args.input else Dataset.synthetic(args.sample, args.seed)
+    if args.category:
+        dataset = Dataset([f for f in dataset.findings if f.category == args.category])
     if not dataset.findings:
         raise ValueError("No usable findings")
     options = ModelOptions(args.power, args.neighbors, scale_x=args.scale_x, scale_y=args.scale_y, chunk_size=args.chunk_size)
@@ -513,6 +539,9 @@ def run(args: argparse.Namespace) -> dict:
     bounds.validate()
     report = {
         "tool": "owasp-proto",
+        "version": "2.0.0",
+        "taxonomy": "OWASP Top 10 2021-inspired, custom labels",
+        "cv_mode": args.cv_mode,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": "imported" if args.input else "synthetic",
         "interpretation": "Interpolated scores are estimates, not confirmed vulnerabilities or calibrated probabilities",
@@ -523,16 +552,24 @@ def run(args: argparse.Namespace) -> dict:
         "model": asdict(options),
     }
     if args.cross_validate:
-        report["cross_validation"] = asdict(Evaluator.cross_validate(dataset, options, args.folds, args.seed))
+        report["cross_validation"] = asdict(Evaluator.cross_validate(dataset, options, args.folds, args.seed, args.cv_mode))
     if args.optimize:
-        report["optimization"] = Evaluator.optimize(dataset, args.powers, [args.neighbors], args.folds, args.seed, options)
+        report["optimization"] = Evaluator.optimize(dataset, args.powers, args.neighbor_grid or [args.neighbors], args.folds, args.seed, options, args.cv_mode)
+    if args.apply_best:
+        if not args.optimize:
+            raise ValueError("--apply-best requires --optimize")
+        best = report["optimization"]["best"]
+        options = replace(options, power=best["power"], neighbors=best["neighbors"])
+        report["model"] = asdict(options)
     model = IDWModel(options).fit(dataset)
+    if args.dashboard:
+        report["surface"] = [asdict(p) for p in model.iter_grid(bounds, 16)]
     if args.predict:
         report["point_prediction"] = asdict(model.predict_one(*args.predict))
     if args.grid_output:
-        predictions = model.predict_grid(bounds, args.resolution)
+        predictions = model.iter_grid(bounds, args.resolution)
         ReportWriter.write_predictions(args.grid_output, predictions)
-        report["grid"] = {"output": args.grid_output, "points": len(predictions), "resolution": args.resolution}
+        report["grid"] = {"output": args.grid_output, "points": (args.resolution + 1) ** 2, "resolution": args.resolution}
     if args.report_output:
         ReportWriter.write_json(args.report_output, report)
     return report
@@ -543,11 +580,130 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
     try:
-        ReportWriter.display(run(args))
+        if args.self_test:
+            return self_test()
+        if args.doctor:
+            print(f"Python {sys.version.split()[0]} | NumPy {np.__version__}")
+            import scipy
+            print(f"SciPy {scipy.__version__}")
+            return 0
+        report = run(args)
+        if args.dashboard:
+            dashboard(report, not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ)
+        else:
+            ReportWriter.display(report)
         return 0
     except (ValueError, OSError, OverflowError) as exc:
         LOGGER.error("%s", exc)
         return 1
+
+
+
+@contextmanager
+def atomic_text(target: Path):
+    """Publish complete reports using a temporary file in the same directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".owasp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def validation_partitions(dataset, folds, seed, mode):
+    """Keep exact coordinate groups together; spatial mode holds out x bands."""
+    if mode == "random":
+        return Evaluator.folds(len(dataset.findings), folds, seed)
+    groups = defaultdict(list)
+    for index, finding in enumerate(dataset.findings):
+        groups[(finding.x, finding.y)].append(index)
+    keys = sorted(groups)
+    if folds < 2 or len(keys) < 2:
+        raise ValueError("Validation requires two distinct locations and folds")
+    if mode == "grouped":
+        random.Random(seed).shuffle(keys)
+    else:
+        # Keep identical x coordinates in the same held-out band.
+        bands = defaultdict(list)
+        for key in keys:
+            bands[key[0]].extend(groups[key])
+        groups = bands
+        keys = sorted(bands)
+        if len(keys) < 2:
+            raise ValueError("Spatial validation requires distinct x coordinates")
+    partitions = np.array_split(np.arange(len(keys)), min(folds, len(keys)))
+    return [np.array([i for k in part for i in groups[keys[int(k)]]], dtype=int)
+            for part in partitions]
+
+
+def dashboard(report, color):
+    """Render a fixed-size risk surface, with north/up corresponding to high y."""
+    stats = report["statistics"]
+    print("OWASP PROTO 2.0 / RISK OBSERVATORY")
+    print("=" * 64)
+    print(f"Observations: {stats['count']}   Mean risk: {stats['mean']:.3f}")
+    print(f"Source: {report['source']}   CV mode: {report['cv_mode']}")
+    print("\nINTERPOLATED SURFACE (high y at top)")
+    palette = [17, 19, 25, 31, 37, 70, 142, 178, 202, 196]
+    symbols = " .:-=+*#%@"
+    surface = report["surface"]
+    for y in reversed(range(17)):
+        row = []
+        for x in range(17):
+            risk = surface[x * 17 + y]["risk"]
+            level = min(9, max(0, int(risk)))
+            row.append(f"\033[48;5;{palette[level]}m  \033[0m" if color else symbols[level] * 2)
+        print("".join(row))
+    print("0 low  --------------------  10 high")
+    print("\nCATEGORY MEANS")
+    for name, values in stats["categories"].items():
+        mean = values["mean"]
+        print(f"{name:32} {mean:5.2f} {'#' * round(mean * 2)}")
+    if "cross_validation" in report:
+        cv = report["cross_validation"]
+        print(f"\nRMSE {cv['rmse']:.4f} | MAE {cv['mae']:.4f} | Bias {cv['bias']:.4f}")
+    print("\nExploratory estimates; not confirmed vulnerabilities or probabilities.")
+
+
+def self_test():
+    """Run deterministic numerical and export checks without external data."""
+    import unittest
+
+    class Regression(unittest.TestCase):
+        def test_duplicates(self):
+            data = Dataset([Finding(0, 0, 2, "A"), Finding(0, 0, 8, "A")])
+            self.assertAlmostEqual(IDWModel(ModelOptions(neighbors=1)).fit(data).predict_one(0, 0).risk, 5)
+
+        def test_grouped(self):
+            data = Dataset([Finding(0, 0, 2, "A"), Finding(0, 0, 8, "A"), Finding(1, 1, 4, "A")])
+            parts = validation_partitions(data, 2, 42, "grouped")
+            self.assertTrue(any({0, 1}.issubset(set(p)) for p in parts))
+
+        def test_grid(self):
+            model = IDWModel(ModelOptions()).fit(Dataset.synthetic(20, 42))
+            self.assertEqual(len(list(model.iter_grid(Bounds(0, 1, 0, 1), 3))), 16)
+
+        def test_cv(self):
+            result = Evaluator.cross_validate(Dataset.synthetic(30, 42), ModelOptions(), 3, 42, "spatial")
+            self.assertEqual(result.observations, 30)
+            self.assertTrue(math.isfinite(result.rmse))
+
+        def test_atomic(self):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "report.json"
+                ReportWriter.write_json(str(path), {"ok": True})
+                self.assertEqual(json.loads(path.read_text()), {"ok": True})
+
+        def test_reproducibility(self):
+            self.assertEqual(Dataset.synthetic(10, 42).findings, Dataset.synthetic(10, 42).findings)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Regression)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
 
 if __name__ == "__main__":
